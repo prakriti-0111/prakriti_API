@@ -3252,12 +3252,286 @@ exports.edit = async (req, res) => {
       .status(errorCodes.default)
       .send(formatErrorResponse("Purchase not found"));
   }
-  res.send(
-    formatResponse(
-      await PurchaseEditCollection(purchase, req),
-      "Purchase edit details",
-    ),
-  );
+  let result = await PurchaseEditCollection(purchase, req);
+  result.own_supplier = isOwnSupplierPurchase(purchase, purchase.supplier);
+  if (purchase.is_approved == 1) {
+    // After approval only items still sitting in the owner's stock can change,
+    // and only on purchases from the owner's own supplier.
+    let userID = isManager(req) ? req.userId : await getWorkingUserID(req);
+    let inStockIds = result.own_supplier
+      ? await getEditableApprovedItemIds(purchase.id, userID)
+      : new Set();
+    result.products = result.products.map((p) => ({
+      ...p,
+      in_stock: inStockIds.has(p.id),
+    }));
+  }
+  res.send(formatResponse(result, "Purchase edit details"));
+};
+
+/**
+ * True when the purchase's supplier is a supplier account the purchaser added
+ * (not the super admin or another admin selling to them).
+ */
+const isOwnSupplierPurchase = (purchase, supplier) =>
+  !!supplier &&
+  supplier.role_id == getRoleId("supplier") &&
+  supplier.parent_id == purchase.user_id;
+
+const purchaseUserError = (message) =>
+  Object.assign(new Error(message), { isUserError: true });
+
+/**
+ * Purchase product ids of an accepted purchase that are still in the user's
+ * own stock as their own certificate row (not sold, transferred or returned).
+ */
+const getEditableApprovedItemIds = async (purchaseId, userID, t = null) => {
+  let stocks = await StockModel.findAll({
+    where: {
+      purchase_id: purchaseId,
+      user_id: userID,
+      quantity: { [Op.gt]: 0 },
+      certificate_no: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: "" }] },
+    },
+    attributes: ["purchase_product_id"],
+    transaction: t,
+  });
+  return new Set(stocks.map((s) => s.purchase_product_id));
+};
+
+/**
+ * Edit items of an accepted purchase: rewrites the purchase item, its stock
+ * row and stock materials, then recomputes the invoice totals and due.
+ */
+const updateApprovedPurchase = async (req, res, purchase, userID) => {
+  let data = req.body;
+  let products = data.products || [];
+
+  if (products.some((p) => !p.id || p.id == 0)) {
+    return res
+      .status(errorCodes.default)
+      .send(
+        formatErrorResponse("Items cannot be added to an accepted purchase."),
+      );
+  }
+  let edited = products.filter((p) => p.is_edited);
+  if (!edited.length) {
+    return res
+      .status(errorCodes.default)
+      .send(formatErrorResponse("No item changes to save."));
+  }
+
+  try {
+    await sequelize.transaction(async (t) => {
+      let editableIds = await getEditableApprovedItemIds(
+        purchase.id,
+        userID,
+        t,
+      );
+
+      for (let item of edited) {
+        let pp = await PurchaseProductModel.findOne({
+          where: { id: item.id, purchase_id: purchase.id },
+          transaction: t,
+        });
+        if (!pp) {
+          throw purchaseUserError("Item is not part of this purchase.");
+        }
+        let stock = editableIds.has(pp.id)
+          ? await StockModel.findOne({
+              where: {
+                purchase_id: purchase.id,
+                purchase_product_id: pp.id,
+                user_id: userID,
+                quantity: { [Op.gt]: 0 },
+              },
+              transaction: t,
+            })
+          : null;
+        if (!stock) {
+          throw purchaseUserError(
+            `Item ${pp.certificate_no || pp.id} is no longer in your stock, so it cannot be edited.`,
+          );
+        }
+
+        let certificate_no = cleanInput(item.certificate_no);
+        if (isEmpty(certificate_no)) {
+          throw purchaseUserError("Certificate # is required.");
+        }
+        if (certificate_no != stock.certificate_no) {
+          let duplicate = await StockModel.findOne({
+            where: { certificate_no: certificate_no, id: { [Op.ne]: stock.id } },
+            transaction: t,
+          });
+          if (duplicate) {
+            throw purchaseUserError(
+              `Certificate # ${certificate_no} is duplicate.`,
+            );
+          }
+        }
+
+        let materials = item.materials || [];
+        if (!materials.length) {
+          throw purchaseUserError("Item must have at least one material.");
+        }
+
+        let current_image = null;
+        if (
+          typeof item.current_image === "string" &&
+          item.current_image.startsWith("data:")
+        ) {
+          let image_path = await base64FileUpload(item.current_image, "products");
+          if (image_path) current_image = image_path.path;
+        }
+
+        let total_weight = weightFormat(
+          String(item.total_weight ?? "").replace(/[^0-9.]/g, ""),
+        );
+        let ppObj = {
+          size_id: item.size_id || null,
+          certificate_no: certificate_no,
+          total_weight: total_weight,
+          sub_price: priceFormat(item.sub_price),
+          making_charge: priceFormat(item.making_charge),
+          rep: priceFormat(item.rep),
+          tax: priceFormat(item.tax),
+          total: priceFormat(item.total),
+        };
+        if (current_image) ppObj.current_image = current_image;
+        await PurchaseProductModel.update(ppObj, {
+          where: { id: pp.id },
+          transaction: t,
+        });
+
+        let product = pp.product_id
+          ? await ProductModel.findByPk(pp.product_id, { transaction: t })
+          : null;
+        let category_id = product ? product.category_id : null;
+
+        await PurchaseProductMaterialModel.destroy({
+          where: { purchase_id: purchase.id, purchase_product_id: pp.id },
+          transaction: t,
+        });
+        await StockMaterialModel.destroy({
+          where: { stock_id: stock.id },
+          transaction: t,
+        });
+        for (let m of materials) {
+          await PurchaseProductMaterialModel.create(
+            {
+              purchase_id: purchase.id,
+              purchase_product_id: pp.id,
+              material_id: m.material_id,
+              weight: weightFormat(m.weight),
+              pakka_weight: weightFormat(m.pakka_weight),
+              quantity: m.quantity || 0,
+              purity_id: m.purity_id,
+              unit_id: m.unit_id,
+              rate: m.rate,
+              amount: m.amount,
+            },
+            { transaction: t },
+          );
+
+          let weight_in_gram = m.weight_in_gram;
+          if (isEmpty(weight_in_gram) || isNaN(parseFloat(weight_in_gram))) {
+            let unit = await UnitModel.findByPk(m.unit_id, { transaction: t });
+            weight_in_gram = unit ? convertUnitToGram(unit.name, m.weight) : 0;
+          }
+          await StockMaterialModel.create(
+            {
+              stock_id: stock.id,
+              material_id: m.material_id,
+              weight: weightFormat(m.weight),
+              weight_in_gram: weightFormat(weight_in_gram),
+              quantity: m.quantity || 0,
+              purity_id: m.purity_id,
+              unit_id: m.unit_id,
+              category_id: category_id,
+            },
+            { transaction: t },
+          );
+        }
+
+        let stockObj = {
+          certificate_no: certificate_no,
+          size_id: item.size_id || null,
+          purity_id: materials[0].purity_id || null,
+          total_weight: total_weight,
+        };
+        if (current_image) stockObj.current_image = current_image;
+        await StockModel.update(stockObj, {
+          where: { id: stock.id },
+          transaction: t,
+        });
+      }
+
+      // invoice totals from the stored items, same formula as update()
+      let rows = await PurchaseProductModel.findAll({
+        where: { purchase_id: purchase.id },
+        transaction: t,
+      });
+      let total_amount = 0,
+        tax = 0,
+        taxable_amount = 0;
+      for (let r of rows) {
+        let sub_price = parseFloat(r.sub_price) || 0;
+        let making_charge = parseFloat(r.making_charge) || 0;
+        let rowTax = parseFloat(r.tax) || 0;
+        total_amount += parseFloat(r.total) || sub_price + making_charge + rowTax;
+        tax += rowTax;
+        taxable_amount += sub_price + making_charge;
+      }
+      let total_payable = priceFormat(
+        total_amount -
+          (parseFloat(purchase.discount) || 0) -
+          (parseFloat(purchase.return_amount) || 0),
+      );
+      let paid_amount = parseFloat(purchase.paid_amount) || 0;
+      if (total_payable < paid_amount) {
+        throw purchaseUserError(
+          `New invoice total ${total_payable} is less than the ${priceFormat(paid_amount)} already paid.`,
+        );
+      }
+      let due_amount = priceFormat(total_payable - paid_amount);
+
+      let req_data = !isEmpty(purchase.req_data)
+        ? decodeFromStorage(purchase.req_data)
+        : null;
+      if (req_data && Array.isArray(req_data.products)) {
+        req_data.products = req_data.products.map((p) => {
+          let e = edited.find((x) => x.id == p.id);
+          return e ? { ...p, ...e, current_image: p.current_image } : p;
+        });
+      }
+
+      await PurchaseModel.update(
+        {
+          notes: data.notes,
+          total_amount: priceFormat(total_amount),
+          tax: priceFormat(tax),
+          taxable_amount: priceFormat(taxable_amount),
+          bill_amount: total_payable,
+          total_payable: total_payable,
+          due_amount: due_amount,
+          status: due_amount > 0 ? "due" : "paid",
+          ...(req_data ? { req_data: encodeForStorage(req_data) } : {}),
+        },
+        { where: { id: purchase.id }, transaction: t },
+      );
+    });
+  } catch (error) {
+    if (error.isUserError) {
+      return res
+        .status(errorCodes.default)
+        .send(formatErrorResponse(error.message));
+    }
+    addLog("err: " + error.toString());
+    return res
+      .status(errorCodes.default)
+      .send(formatErrorResponse("Purchase does not update due to some error"));
+  }
+  res.send(formatResponse([], "Purchase and stock updated successfully!"));
 };
 
 /**
@@ -3269,13 +3543,23 @@ exports.edit = async (req, res) => {
 exports.update = async (req, res) => {
   let userID = isManager(req) ? req.userId : await getWorkingUserID(req);
   let purchase = await PurchaseModel.findOne({
-    where: { id: req.params.id, user_id: userID, is_approved: 0 },
+    where: { id: req.params.id, user_id: userID, is_approved: [0, 1] },
   });
 
   if (!purchase) {
     return res
       .status(errorCodes.default)
       .send(formatErrorResponse("Purchase is not found."));
+  }
+
+  if (purchase.is_approved == 1) {
+    let supplier = await UserModel.findByPk(purchase.supplier_id);
+    if (!isEmpty(purchase.sale_id) || !isOwnSupplierPurchase(purchase, supplier)) {
+      return res
+        .status(errorCodes.default)
+        .send(formatErrorResponse("You can't edit this purchase."));
+    }
+    return updateApprovedPurchase(req, res, purchase, userID);
   }
 
   let data = req.body;
@@ -3447,6 +3731,75 @@ exports.update = async (req, res) => {
           }
         } else {
           ppIds.push(thisItem.id);
+
+          // existing row edited on the invoice: rewrite it and its materials
+          if (thisItem.is_edited) {
+            let existingProduct = await PurchaseProductModel.findOne({
+              where: { id: thisItem.id, purchase_id: purchase.id },
+              transaction: t,
+            });
+            if (!existingProduct) {
+              throw new Error(
+                "Purchase product " + thisItem.id + " is not in this purchase",
+              );
+            }
+
+            let updateObj = {
+              product_id: isEmpty(thisItem.product_id)
+                ? null
+                : thisItem.product_id,
+              worker_id: thisItem.worker_id || null,
+              size_id: thisItem.size_id || null,
+              certificate_no: cleanInput(thisItem.certificate_no),
+              total_weight: weightFormat(thisItem.total_weight),
+              sub_price: priceFormat(thisItem.sub_price),
+              making_charge: priceFormat(thisItem.making_charge),
+              rep: priceFormat(thisItem.rep),
+              tax: priceFormat(thisItem.tax),
+              total: priceFormat(thisItem.total),
+            };
+            // only a newly picked image arrives as base64; keep the old one otherwise
+            if (
+              typeof thisItem.current_image === "string" &&
+              thisItem.current_image.startsWith("data:")
+            ) {
+              let image_path = await base64FileUpload(
+                thisItem.current_image,
+                "products",
+              );
+              if (image_path) updateObj.current_image = image_path.path;
+            }
+            await PurchaseProductModel.update(updateObj, {
+              where: { id: existingProduct.id },
+              transaction: t,
+            });
+
+            await PurchaseProductMaterialModel.destroy({
+              where: {
+                purchase_id: purchase.id,
+                purchase_product_id: existingProduct.id,
+              },
+              transaction: t,
+            });
+            for (let x = 0; x < (thisItem.materials || []).length; x++) {
+              let m = thisItem.materials[x];
+              await PurchaseProductMaterialModel.create(
+                {
+                  purchase_id: purchase.id,
+                  purchase_product_id: existingProduct.id,
+                  material_id: m.material_id,
+                  weight: weightFormat(m.weight),
+                  pakka_weight: weightFormat(m.pakka_weight),
+                  quantity: m.quantity || 0,
+                  purity_id: m.purity_id,
+                  unit_id: m.unit_id,
+                  rate: m.rate,
+                  amount: m.amount,
+                },
+                { transaction: t },
+              );
+            }
+          }
         }
 
         // if (!isEmpty(worker_id)) {
@@ -5110,7 +5463,6 @@ exports.downloadInvoiceInfo = async (req, res) => {
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 38px; padding: 5px 3px;">Unit</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 50px; padding: 5px 3px;">Rate</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 600; border: 1px solid #ffffff; width: 65px; padding: 5px 3px;"><b>Making<br/>Charge</b></th>
-                                      <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 48px; padding: 5px 3px;">Tax<br/>%</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 75px; padding: 5px 3px;">Amount (₹)</th>
                                   </tr>
                                   <tr style="background-color: #1E2757;">
@@ -5125,6 +5477,8 @@ exports.downloadInvoiceInfo = async (req, res) => {
     let totalTaxableAmt = 0;
     let totalMakingCharge = 0;
     let totalTax = 0;
+    let totalMaterialTax = 0;
+    let taxPercentSet = new Set();
 
     if (purchaseData.products) {
       purchaseData.products.forEach((product) => {
@@ -5152,6 +5506,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
       let taxPercent = parseFloat(item.tax) || 0;
       totalTaxableAmt += taxableAmt;
       totalTax += (taxableAmt * taxPercent) / 100;
+      taxPercentSet.add(taxPercent);
       item.material.forEach((mat) => {
         const key = mat.name;
         if (!materialTotals[key]) {
@@ -5160,12 +5515,20 @@ exports.downloadInvoiceInfo = async (req, res) => {
             unit: mat.unit,
             rate: parseFloat(mat.rate) || 0,
             amount: 0,
+            tax: 0,
+            taxPercents: new Set(),
             isGold: key.toLowerCase().includes("gold"),
           };
         }
+        const matAmount =
+          mat.material_cost != null /* after the discount */
+            ? parseFloat(mat.material_cost) || 0
+            : (parseFloat(mat.weight) || 0) * (parseFloat(mat.rate) || 0);
         materialTotals[key].weight += parseFloat(mat.weight) || 0;
-        materialTotals[key].amount +=
-          (parseFloat(mat.weight) || 0) * (parseFloat(mat.rate) || 0);
+        materialTotals[key].amount += matAmount;
+        materialTotals[key].tax += (matAmount * taxPercent) / 100;
+        materialTotals[key].taxPercents.add(taxPercent);
+        totalMaterialTax += (matAmount * taxPercent) / 100;
       });
 
       let materialNames = item.material.map((itm) => itm.name).join("<br/>");
@@ -5174,7 +5537,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
         .join("<br/>");
       let materialUnits = item.material.map((itm) => itm.unit).join("<br/>");
       let materialRates = item.material
-        .map((itm) => parseFloat(itm.rate).toFixed(2))
+        .map((itm) => /* rate after discount, so it matches the amount charged */ (itm.material_cost != null && parseFloat(itm.weight) ? parseFloat(itm.material_cost) / parseFloat(itm.weight) : parseFloat(itm.rate)).toFixed(2))
         .join("<br/>");
       let bgTrColor = i % 2 == 0 ? "#f5f5f5" : "#ffffff";
       let slNo = i + 1 <= 9 ? "0" + (i + 1) : i + 1;
@@ -5191,19 +5554,18 @@ exports.downloadInvoiceInfo = async (req, res) => {
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${materialUnits}</td>
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${materialRates}</td>
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${makingCharge > 0 ? makingCharge.toFixed(2) : "-"}</td>
-                  <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${item.tax}%</td>
                   <td style="text-align: right; font-size: 11px; font-weight: 600; padding: 6px 4px; border: 1px solid #e0e0e0; color: #1E2746;">${item.taxableAmount.toFixed(2)}</td>
               </tr>`;
     }
 
     /* Summary rows below the table */
-    html += `<tr><td colspan="12" style="border-bottom: none; padding: 4px;"></td></tr>`;
+    html += `<tr><td colspan="11" style="border-bottom: none; padding: 4px;"></td></tr>`;
 
     /* Total Gross Weight */
     html += `<tr>
-                <td colspan="5" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; border-bottom: 1px solid #e0e0e0;">Total Gross Weight (GW)</td>
-                <td colspan="2" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #e0e0e0;">${totalGrossWeight.toFixed(3)} gm</td>
-                <td colspan="5" style="border-bottom: 1px solid #e0e0e0;"></td>
+                <td colspan="3" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; border-bottom: 1px solid #e0e0e0;">Total Gross Weight (GW)</td>
+                <td colspan="2" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #e0e0e0;">${totalGrossWeight.toFixed(3)} gm</td>
+                <td colspan="6" style="border-bottom: 1px solid #e0e0e0;"></td>
             </tr>`;
 
     /* Material-wise totals (gold first) */
@@ -5217,28 +5579,62 @@ exports.downloadInvoiceInfo = async (req, res) => {
       let isGold = name.toLowerCase().includes("gold");
       let fontWeight = isGold ? "600" : "400";
       let fontColor = isGold ? "#1E2746" : "#555";
+      let matTaxPct =
+        data.taxPercents.size === 1 ? `x ${[...data.taxPercents][0]}%` : "";
       html += `<tr>
-                  <td colspan="4" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; border-bottom: 1px solid #eeeeee;">${name}</td>
+                  <td colspan="3" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; border-bottom: 1px solid #eeeeee;">${name}</td>
                   <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${data.weight.toFixed(3)} ${data.unit}</td>
-                  <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">x ${data.rate.toFixed(2)}</td>
+                  <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">x ${(data.weight ? data.amount / data.weight : data.rate).toFixed(2)}</td>
                   <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${data.amount.toFixed(2)}</td>
-                  <td colspan="2" style="border-bottom: 1px solid #eeeeee;"></td>
+                  <td style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${matTaxPct}</td>
+                  <td style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${(data.amount + data.tax).toFixed(2)}</td>
               </tr>`;
     }
 
-    /* Making Charge */
+    /* Making Charge — its tax is the remainder once material tax is out, so
+       the rows always add up to the totals below. The x N% label only shows
+       when every item shares one rate. */
+    let makingChargeTax = totalTax - totalMaterialTax;
     if (totalMakingCharge > 0) {
+      let makingTaxPct =
+        taxPercentSet.size === 1 ? `x ${[...taxPercentSet][0]}%` : "";
       html += `<tr>
-                  <td colspan="8" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Making Charge</td>
+                  <td colspan="7" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Making Charge</td>
                   <td colspan="2" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${totalMakingCharge.toFixed(2)}</td>
-                  <td colspan="2"></td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: center; white-space: nowrap;">${makingTaxPct}</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${(totalMakingCharge + makingChargeTax).toFixed(2)}</td>
               </tr>`;
     }
 
-    /* Taxable Amount total */
+    /* Report Charge - right after the making charge, and part of the taxable amount */
+    const summaryReportQty = purchaseData.sale
+      ? parseInt(purchaseData.sale.report_qty) || 0
+      : 0;
+    const summaryReportRate = purchaseData.sale
+      ? parseFloat(purchaseData.sale.report_charge) || 0
+      : 0;
+    const summaryReportTaxPct = purchaseData.sale
+      ? parseFloat(purchaseData.sale.report_tax_percentage) || 0
+      : 0;
+    const summaryReportAmt = summaryReportQty * summaryReportRate;
+    const summaryReportTax = (summaryReportAmt * summaryReportTaxPct) / 100;
+    if (summaryReportAmt > 0) {
+      html += `<tr>
+                  <td colspan="7" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Report Charge (${summaryReportQty} pcs x ${summaryReportRate.toFixed(2)})</td>
+                  <td colspan="2" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${summaryReportAmt.toFixed(2)}</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: center; white-space: nowrap;">x ${summaryReportTaxPct}%</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${(summaryReportAmt + summaryReportTax).toFixed(2)}</td>
+              </tr>`;
+    }
+
+    /* Total: net in the amount column, gross in the with-tax column */
+    const totalBeforeTax = totalTaxableAmt + summaryReportAmt;
+    const totalTaxAll = totalTax + summaryReportTax;
     html += `<tr style="border: none;">
-                <td colspan="9" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 4px 4px 2px; border-top: 2px solid #90caf9; border-bottom: none;">Taxable Amt.</td>
-                <td colspan="3" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; padding: 4px 4px 2px; border-top: 2px solid #90caf9; border-bottom: none;">${totalTaxableAmt.toFixed(2)}</td>
+                <td colspan="7" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">Total</td>
+                <td colspan="2" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${totalBeforeTax.toFixed(2)}</td>
+                <td style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${totalTaxAll.toFixed(2)}</td>
+                <td style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${(totalBeforeTax + totalTaxAll).toFixed(2)}</td>
             </tr>`;
 
     let receive_metal = 0;
@@ -5261,25 +5657,6 @@ exports.downloadInvoiceInfo = async (req, res) => {
     let rest_metal =
       Math.round((fine_metals - receive_metal) * 100) / 100 + 0;
 
-    let totalReportCharge = 0;
-    let taxOnReportCharge = 0;
-    if (purchaseData.sale) {
-      totalReportCharge =
-        parseInt(purchaseData.sale.report_qty) *
-        parseFloat(purchaseData.sale.report_charge);
-      taxOnReportCharge =
-        (totalReportCharge *
-          parseFloat(purchaseData.sale.report_tax_percentage)) /
-        100;
-    }
-
-    if (purchaseData.sale && purchaseData.sale.report_qty > 0) {
-      html += `<tr style="border: none;">
-                  <td colspan="2" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 2px 4px; border: none;">Report Charges (${parseFloat(purchaseData.sale.report_tax_percentage).toFixed(0)}%)</td>
-                  <td colspan="6" style="font-size: 12px; color: #555; padding: 2px 4px; border: none;">${purchaseData.sale.report_qty} Pics x ${parseFloat(purchaseData.sale.report_charge).toFixed(2)} =</td>
-                  <td colspan="4" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; padding: 2px 4px; border: none;">${totalReportCharge.toFixed(2)}</td>
-              </tr>`;
-    }
 
     if (metalExists) {
       metalHtml = `<table cellspacing="0" cellpadding="0" width="100%" style="border-collapse: collapse;">`;
