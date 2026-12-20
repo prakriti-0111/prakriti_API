@@ -238,6 +238,44 @@ exports.index = async (req, res) => {
 };
 
 /**
+ * Adds sl_no and the running due balance to purchase ledger rows.
+ * Takes the rows newest-first and returns them newest-first.
+ *
+ * - A purchase adds its bill amount, unless it was declined or returned
+ *   (neither is owed to the supplier).
+ * - A debit payment reduces the due by the amount actually paid.
+ * - A credit payment is the mirror entry written beside an advance debit
+ *   ("advance amount changed to paid amount"), so it does not move the due.
+ * - Payments of a declined/returned purchase are ignored with it.
+ */
+const withLedgerRunningBalance = (rows) => {
+  const isOwed = (tx) => tx.is_approved != 2 && tx.approve_status != "Returned";
+  const notOwedPurchaseIds = new Set(
+    rows.filter((tx) => tx.type == "Purchase" && !isOwed(tx)).map((tx) => tx.id),
+  );
+
+  let runningBalance = 0;
+  return rows
+    .slice()
+    .reverse()
+    .map((tx, index) => {
+      const amount = parseFloat(tx.txn_amount) || 0;
+      if (tx.type == "Purchase") {
+        if (isOwed(tx)) runningBalance += amount;
+      } else if (tx.txn_type == "debit" && !notOwedPurchaseIds.has(tx.id)) {
+        runningBalance -= amount;
+      }
+      return {
+        ...tx,
+        txn_date: formatDateTime(tx.txn_date, 8),
+        sl_no: index + 1,
+        balance: displayAmount(runningBalance),
+      };
+    })
+    .reverse();
+};
+
+/**
  * Retrive purchase txn ledger
  */
 exports.txnLedger = async (req, res) => {
@@ -402,84 +440,8 @@ exports.txnLedger = async (req, res) => {
 
     compactLog("tableData:", _compact(tableData));
 
-    let temp_invoice_no = "";
-    let temp_invoice_index = -1;
-    let temp_balance = 0;
-    for (let i = 0; i < tableData.length; i++) {
-      let tx = tableData[i];
-
-      if (temp_invoice_no == "") {
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      } else if (
-        temp_invoice_no != "" &&
-        temp_invoice_no != tx.invoice_number
-      ) {
-        tableData[temp_invoice_index].txn_amount = temp_balance;
-        //tableData[temp_invoice_index].payment_amount = displayAmount(temp_balance);
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      }
-
-      if (tx.type.toLowerCase() == "payment" && tx.txn_type == "credit") {
-        //compactLog(`temp_balance : ${temp_balance}, credited txn_amount : ${tx.txn_amount}, balance : ${temp_balance - tx.txn_amount}`)
-        temp_balance -= tx.txn_amount;
-        temp_balance = temp_balance > 0 ? temp_balance : 0;
-      } else if (tx.type.toLowerCase() == "purchase" && tx.is_approved != 2) {
-        temp_balance = tx.txn_amount;
-      }
-      //compactLog("temp_invoice_no : ", temp_invoice_no, "temp_balance : ", temp_balance);
-    }
-
-    //compactLog("after tableData: ", tableData);
-
     // Compute running balance (Due Amount)
-    let runningBalance = 0;
-    let tempAdvanceDebitInvoice_idx = -1;
-    let hasAdvanceDebit = false;
-    const passbook = tableData
-      .reverse()
-      .map((tx, index) => {
-        /* if (tx.type === 'Purchase') {
-        runningBalance += tx.txn_amount;
-      } else if (tx.type === 'Payment') {
-        runningBalance -= tx.txn_amount;
-      } */
-        if (
-          tempAdvanceDebitInvoice_idx > -1 &&
-          tempAdvanceDebitInvoice_idx + 1 != index
-        ) {
-          tempAdvanceDebitInvoice_idx = -1;
-        }
-        if (tx.txn_type == "" && tx.is_approved != 2) {
-          runningBalance += tx.txn_amount;
-        } else if (
-          tx.type.toLowerCase() == "payment" &&
-          tx.txn_type == "credit"
-        ) {
-          runningBalance -= tx.pay_amount;
-        } else if (
-          tx.txn_type == "credit" &&
-          (tempAdvanceDebitInvoice_idx == -1 ||
-            (tempAdvanceDebitInvoice_idx > -1 &&
-              tempAdvanceDebitInvoice_idx + 1 != index))
-        ) {
-          runningBalance += tx.txn_amount;
-        } else if (tx.txn_type == "debit" && tx.is_advance) {
-          runningBalance -= tx.txn_amount;
-          ((tempAdvanceDebitInvoice_idx = index), (hasAdvanceDebit = true));
-        } else if (tx.txn_type == "debit") {
-          runningBalance -= tx.txn_amount;
-        }
-
-        return {
-          ...tx,
-          txn_date: formatDateTime(tx.txn_date, 8),
-          sl_no: index + 1,
-          balance: displayAmount(runningBalance),
-        };
-      })
-      .reverse();
+    const passbook = withLedgerRunningBalance(tableData);
 
     compactLog("passbook:", _compact(passbook));
 
@@ -663,84 +625,8 @@ exports.downloadTxnLedger = async (req, res) => {
 
     compactLog("tableData:", _compact(tableData));
 
-    let temp_invoice_no = "";
-    let temp_invoice_index = -1;
-    let temp_balance = 0;
-    for (let i = 0; i < tableData.length; i++) {
-      let tx = tableData[i];
-
-      if (temp_invoice_no == "") {
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      } else if (
-        temp_invoice_no != "" &&
-        temp_invoice_no != tx.invoice_number
-      ) {
-        tableData[temp_invoice_index].txn_amount = temp_balance;
-        //tableData[temp_invoice_index].payment_amount = displayAmount(temp_balance);
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      }
-
-      if (tx.type.toLowerCase() == "payment" && tx.txn_type == "credit") {
-        //compactLog(`temp_balance : ${temp_balance}, credited txn_amount : ${tx.txn_amount}, balance : ${temp_balance - tx.txn_amount}`)
-        temp_balance -= tx.txn_amount;
-        temp_balance = temp_balance > 0 ? temp_balance : 0;
-      } else if (tx.type.toLowerCase() == "purchase" && tx.is_approved != 2) {
-        temp_balance = tx.txn_amount;
-      }
-      //compactLog("temp_invoice_no : ", temp_invoice_no, "temp_balance : ", temp_balance);
-    }
-
-    //compactLog("after tableData: ", tableData);
-
     // Compute running balance (Due Amount)
-    let runningBalance = 0;
-    let tempAdvanceDebitInvoice_idx = -1;
-    let hasAdvanceDebit = false;
-    let passbook = tableData
-      .reverse()
-      .map((tx, index) => {
-        /* if (tx.type === 'Purchase') {
-        runningBalance += tx.txn_amount;
-      } else if (tx.type === 'Payment') {
-        runningBalance -= tx.txn_amount;
-      } */
-
-        if (
-          tempAdvanceDebitInvoice_idx > -1 &&
-          tempAdvanceDebitInvoice_idx + 1 != index
-        ) {
-          tempAdvanceDebitInvoice_idx = -1;
-        }
-        if (tx.txn_type == "" && tx.is_approved != 2) {
-          runningBalance += tx.txn_amount;
-        } else if (
-          tx.type.toLowerCase() == "payment" &&
-          tx.txn_type == "credit"
-        ) {
-          runningBalance -= tx.pay_amount;
-        } else if (
-          tx.txn_type == "credit" &&
-          (tempAdvanceDebitInvoice_idx == -1 ||
-            (tempAdvanceDebitInvoice_idx > -1 &&
-              tempAdvanceDebitInvoice_idx + 1 != index))
-        ) {
-          runningBalance += tx.txn_amount;
-        } else if (tx.txn_type == "debit" && tx.is_advance) {
-          runningBalance -= tx.txn_amount;
-          ((tempAdvanceDebitInvoice_idx = index), (hasAdvanceDebit = true));
-        } else if (tx.txn_type == "debit") {
-          runningBalance -= tx.txn_amount;
-        }
-        return {
-          ...tx,
-          txn_date: formatDateTime(tx.txn_date, 8),
-          sl_no: index + 1,
-          balance: displayAmount(runningBalance),
-        };
-      })
-      .reverse();
+    let passbook = withLedgerRunningBalance(tableData);
 
     passbook = passbook.sort((a, b) => {
       compactLog(
