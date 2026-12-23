@@ -43,8 +43,16 @@ const {
   getRoleId,
   paymentNeedsApproval,
   liveSaleAmounts,
+  supersededPaymentRowIds,
 } = require("@library/common");
 const { getPaginationOptions } = require("@helpers/paginator");
+const {
+  ledgerRowKey,
+  getVisibleLedgerKeys,
+  finalizeLedger,
+  getInvoiceReturnEntries,
+  buildReturnRows,
+} = require("@helpers/ledger");
 const {
   PurchaseListCollection,
 } = require("@resources/superadmin/PurchaseListCollection");
@@ -241,19 +249,14 @@ exports.index = async (req, res) => {
  * Adds sl_no and the running due balance to purchase ledger rows.
  * Takes the rows newest-first and returns them newest-first.
  *
- * - A purchase adds its bill amount, unless it was declined or returned
- *   (neither is owed to the supplier).
- * - A debit payment reduces the due by the amount actually paid.
- * - A credit payment is the mirror entry written beside an advance debit
+ * The rows are accepted purchases only (see @helpers/ledger):
+ * - a purchase adds its bill amount;
+ * - a debit payment reduces the due by the amount actually paid;
+ * - a return takes the returned amount back off;
+ * - a credit payment is the mirror entry written beside an advance debit
  *   ("advance amount changed to paid amount"), so it does not move the due.
- * - Payments of a declined/returned purchase are ignored with it.
  */
 const withLedgerRunningBalance = (rows) => {
-  const isOwed = (tx) => tx.is_approved != 2 && tx.approve_status != "Returned";
-  const notOwedPurchaseIds = new Set(
-    rows.filter((tx) => tx.type == "Purchase" && !isOwed(tx)).map((tx) => tx.id),
-  );
-
   let runningBalance = 0;
   return rows
     .slice()
@@ -261,8 +264,8 @@ const withLedgerRunningBalance = (rows) => {
     .map((tx, index) => {
       const amount = parseFloat(tx.txn_amount) || 0;
       if (tx.type == "Purchase") {
-        if (isOwed(tx)) runningBalance += amount;
-      } else if (tx.txn_type == "debit" && !notOwedPurchaseIds.has(tx.id)) {
+        runningBalance += amount;
+      } else if (tx.type == "Return" || tx.txn_type == "debit") {
         runningBalance -= amount;
       }
       return {
@@ -305,7 +308,7 @@ exports.txnLedger = async (req, res) => {
   }
   if (
     !isEmpty(search) &&
-    !(search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
+    !["purchase", "payment", "return"].includes(search.toLowerCase())
   ) {
     conditions[Op.or] = [
       { invoice_number: { [Op.like]: `%${search}%` } },
@@ -318,10 +321,50 @@ exports.txnLedger = async (req, res) => {
     ...conditions,
     ...getDateFromToWhere(date_from, date_to, "invoice_date"),
   };
+
+  // The balance is worked out from the whole ledger; the search / date /
+  // status filters above only choose which rows are shown (see @helpers/ledger).
+  // Only accepted purchases are owed, so only they are in the ledger.
+  const ledgerConditions = {
+    user_id: userID,
+    is_assigned: is_assigned,
+    is_approved: 1,
+  };
+  if (!isEmpty(supplier_id)) ledgerConditions.supplier_id = supplier_id;
+  const typeFilter =
+    !isEmpty(search) && ["purchase", "payment", "return"].includes(search.toLowerCase())
+      ? search.toLowerCase()
+      : null;
+  // Only approved payments count: pending and failed ones are not listed.
+  // A payment that needed approval is stored twice (the request and the
+  // "accepted" row over it); the superseded request must not be listed again.
+  const livePayments = {
+    status: "success",
+    id: { [Op.notIn]: supersededPaymentRowIds() },
+  };
   const paginatorOptions = getPaginationOptions(page, limit);
 
   try {
-    // Fetch all purchases with their related payments
+    // Rows that pass the search / date / status filters (null = no filter)
+    const visibleKeys = await getVisibleLedgerKeys({
+      InvoiceModel: PurchaseModel,
+      PaymentModel,
+      conditions,
+      ledgerConditions,
+      paymentWhere:
+        !isEmpty(search) && !typeFilter
+          ? {
+              ...livePayments,
+              [Op.or]: [
+                { amount: { [Op.like]: `%${search}%` } },
+                { payment_mode: { [Op.like]: `%${search}%` } },
+                { notes: { [Op.like]: `%${search}%` } },
+              ],
+            }
+          : livePayments,
+    });
+
+    // Fetch the whole ledger: all purchases with their related payments
     const allPurchases = await PurchaseModel.findAll({
     // req_data is an unread longtext audit blob, nothing below reads it
     attributes: { exclude: ["req_data"] },
@@ -330,27 +373,21 @@ exports.txnLedger = async (req, res) => {
           model: PaymentModel,
           as: "payments",
           required: false,
-          where:
-            !isEmpty(search) &&
-            !(
-              search.toLowerCase() == "purchase" ||
-              search.toLowerCase() == "payment"
-            )
-              ? {
-                  [Op.or]: [
-                    /* { invoice_number: { [Op.like]: `%${search}%` } }, */
-                    { amount: { [Op.like]: `%${search}%` } },
-                    { payment_mode: { [Op.like]: `%${search}%` } },
-                    { notes: { [Op.like]: `%${search}%` } },
-                  ],
-                }
-              : undefined,
+          where: livePayments,
         },
       ],
-      where: conditions,
-      order: [["invoice_date", "DESC"]],
-      offset: paginatorOptions.offset,
-      limit: paginatorOptions.limit,
+      where: ledgerConditions,
+      order: [
+        ["invoice_date", "DESC"],
+        // same-day invoices keep the order they were entered in
+        ["id", "ASC"],
+      ],
+    });
+
+    const returnEntries = await getInvoiceReturnEntries({
+      ReturnModel,
+      invoices: allPurchases,
+      kind: "purchase",
     });
 
     // Flatten purchases and payments into a single table structure
@@ -378,6 +415,7 @@ exports.txnLedger = async (req, res) => {
       tableData.push({
         index: c,
         id: purchase.id,
+        row_key: ledgerRowKey.invoice(purchase.id),
         date: formatDateTime(purchase.invoice_date, 8),
         txn_date: purchase.invoice_date,
         invoice_number: purchase.invoice_number,
@@ -400,6 +438,7 @@ exports.txnLedger = async (req, res) => {
         tableData.push({
           index: c,
           id: purchase.id,
+          row_key: ledgerRowKey.payment(pay.id),
           date: formatDateTime(pay.payment_date, 8),
           txn_date: pay.payment_date,
           invoice_number: purchase.invoice_number,
@@ -417,6 +456,11 @@ exports.txnLedger = async (req, res) => {
         });
         c++;
       });
+
+      // Add return rows
+      tableData.push(
+        ...buildReturnRows(purchase, returnEntries.get(purchase.id), () => c++),
+      );
     });
 
     tableData.sort((a, b) => new Date(b.index) - new Date(a.index));
@@ -429,15 +473,6 @@ exports.txnLedger = async (req, res) => {
       );
     });
 
-    if (
-      !isEmpty(search) &&
-      (search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
-    ) {
-      tableData = tableData.filter(
-        (table) => table.type.toLowerCase() == search.toLowerCase(),
-      );
-    }
-
     compactLog("tableData:", _compact(tableData));
 
     // Compute running balance (Due Amount)
@@ -445,10 +480,14 @@ exports.txnLedger = async (req, res) => {
 
     compactLog("passbook:", _compact(passbook));
 
-    let result = {
-      items: passbook,
-      total: passbook.length,
-    };
+    // Filters and the page window are applied last, on rows that already
+    // carry their true balance.
+    let result = finalizeLedger(passbook, {
+      visibleKeys,
+      typeFilter,
+      offset: paginatorOptions.offset,
+      limit: paginatorOptions.limit,
+    });
     res.send(formatResponse(result, "Purchase Ledger List"));
   } catch (err) {
     res.status(errorCodes.default).send(formatErrorResponse(err));
@@ -488,7 +527,7 @@ exports.downloadTxnLedger = async (req, res) => {
   }
   if (
     !isEmpty(search) &&
-    !(search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
+    !["purchase", "payment", "return"].includes(search.toLowerCase())
   ) {
     conditions[Op.or] = [
       { invoice_number: { [Op.like]: `%${search}%` } },
@@ -501,10 +540,50 @@ exports.downloadTxnLedger = async (req, res) => {
     ...conditions,
     ...getDateFromToWhere(date_from, date_to, "invoice_date"),
   };
+
+  // The balance is worked out from the whole ledger; the search / date /
+  // status filters above only choose which rows are shown (see @helpers/ledger).
+  // Only accepted purchases are owed, so only they are in the ledger.
+  const ledgerConditions = {
+    user_id: userID,
+    is_assigned: is_assigned,
+    is_approved: 1,
+  };
+  if (!isEmpty(supplier_id)) ledgerConditions.supplier_id = supplier_id;
+  const typeFilter =
+    !isEmpty(search) && ["purchase", "payment", "return"].includes(search.toLowerCase())
+      ? search.toLowerCase()
+      : null;
+  // Only approved payments count: pending and failed ones are not listed.
+  // A payment that needed approval is stored twice (the request and the
+  // "accepted" row over it); the superseded request must not be listed again.
+  const livePayments = {
+    status: "success",
+    id: { [Op.notIn]: supersededPaymentRowIds() },
+  };
   //const paginatorOptions = getPaginationOptions(page, limit);
 
   try {
-    // Fetch all purchases with their related payments
+    // Rows that pass the search / date / status filters (null = no filter)
+    const visibleKeys = await getVisibleLedgerKeys({
+      InvoiceModel: PurchaseModel,
+      PaymentModel,
+      conditions,
+      ledgerConditions,
+      paymentWhere:
+        !isEmpty(search) && !typeFilter
+          ? {
+              ...livePayments,
+              [Op.or]: [
+                { amount: { [Op.like]: `%${search}%` } },
+                { payment_mode: { [Op.like]: `%${search}%` } },
+                { notes: { [Op.like]: `%${search}%` } },
+              ],
+            }
+          : livePayments,
+    });
+
+    // Fetch the whole ledger: all purchases with their related payments
     const allPurchases = await PurchaseModel.findAll({
     // req_data is an unread longtext audit blob, nothing below reads it
     attributes: { exclude: ["req_data"] },
@@ -513,27 +592,21 @@ exports.downloadTxnLedger = async (req, res) => {
           model: PaymentModel,
           as: "payments",
           required: false,
-          where:
-            !isEmpty(search) &&
-            !(
-              search.toLowerCase() == "purchase" ||
-              search.toLowerCase() == "payment"
-            )
-              ? {
-                  [Op.or]: [
-                    /* { invoice_number: { [Op.like]: `%${search}%` } }, */
-                    { amount: { [Op.like]: `%${search}%` } },
-                    { payment_mode: { [Op.like]: `%${search}%` } },
-                    { notes: { [Op.like]: `%${search}%` } },
-                  ],
-                }
-              : undefined,
+          where: livePayments,
         },
       ],
-      where: conditions,
-      order: [["invoice_date", "DESC"]],
-      //offset: paginatorOptions.offset,
-      //limit: paginatorOptions.limit
+      where: ledgerConditions,
+      order: [
+        ["invoice_date", "DESC"],
+        // same-day invoices keep the order they were entered in
+        ["id", "ASC"],
+      ],
+    });
+
+    const returnEntries = await getInvoiceReturnEntries({
+      ReturnModel,
+      invoices: allPurchases,
+      kind: "purchase",
     });
 
     // Flatten purchases and payments into a single table structure
@@ -561,6 +634,7 @@ exports.downloadTxnLedger = async (req, res) => {
       tableData.push({
         index: c,
         id: purchase.id,
+        row_key: ledgerRowKey.invoice(purchase.id),
         date: formatDateTime(purchase.invoice_date, 8),
         txn_date: purchase.invoice_date,
         invoice_number: purchase.invoice_number,
@@ -584,6 +658,7 @@ exports.downloadTxnLedger = async (req, res) => {
         tableData.push({
           index: c,
           id: purchase.id,
+          row_key: ledgerRowKey.payment(pay.id),
           date: formatDateTime(pay.payment_date, 8),
           txn_date: pay.payment_date,
           invoice_number: purchase.invoice_number,
@@ -602,6 +677,11 @@ exports.downloadTxnLedger = async (req, res) => {
         });
         c++;
       });
+
+      // Add return rows
+      tableData.push(
+        ...buildReturnRows(purchase, returnEntries.get(purchase.id), () => c++),
+      );
     });
 
     tableData.sort((a, b) => new Date(b.index) - new Date(a.index));
@@ -614,19 +694,11 @@ exports.downloadTxnLedger = async (req, res) => {
       );
     });
 
-    if (
-      !isEmpty(search) &&
-      (search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
-    ) {
-      tableData = tableData.filter(
-        (table) => table.type.toLowerCase() == search.toLowerCase(),
-      );
-    }
-
     compactLog("tableData:", _compact(tableData));
 
     // Compute running balance (Due Amount)
     let passbook = withLedgerRunningBalance(tableData);
+    passbook = finalizeLedger(passbook, { visibleKeys, typeFilter }).items;
 
     passbook = passbook.sort((a, b) => {
       compactLog(
