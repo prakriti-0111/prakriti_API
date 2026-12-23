@@ -868,9 +868,11 @@ exports.downloadTxnLedger = async (req, res) => {
       logo = fs.readFileSync(`public/images/logo.png`).toString("base64");
     }
 
+    // The footer follows the page width. A fixed 1000px one is wider than an A4
+    // page and pushed the whole ledger past the right edge of the PDF.
     let footerhtml = `
-                <div class="invoice" style="width: 1000px; padding:15px; margin: 0px; background-color: #f9f9f9; border-top: 2px solid #000;">
-                    <table cellpadding="0" cellspacing="1" width="1000px" style="margin:auto;" >
+                <div class="invoice" style="width: 100%; box-sizing: border-box; padding:15px; margin: 0px; background-color: #f9f9f9; border-top: 2px solid #000;">
+                    <table cellpadding="0" cellspacing="1" width="100%" style="margin:auto;" >
                         <tbody>
                             <tr>
                                 <td><table cellspacing="0" cellpadding="0"
@@ -1214,7 +1216,7 @@ exports.downloadTxnLedger = async (req, res) => {
                                       </td>
                                       <td style="text-align: left;
                                           font-size: 11px;
-                                          font-weight: 400;">
+                                          font-weight: 400; white-space: nowrap;">
                                           ${passbook[i].invoice_number}
                                       </td>
                                       <td style="text-align:
