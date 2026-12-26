@@ -43,8 +43,16 @@ const {
   getRoleId,
   paymentNeedsApproval,
   liveSaleAmounts,
+  supersededPaymentRowIds,
 } = require("@library/common");
 const { getPaginationOptions } = require("@helpers/paginator");
+const {
+  ledgerRowKey,
+  getVisibleLedgerKeys,
+  finalizeLedger,
+  getInvoiceReturnEntries,
+  buildReturnRows,
+} = require("@helpers/ledger");
 const {
   PurchaseListCollection,
 } = require("@resources/superadmin/PurchaseListCollection");
@@ -238,6 +246,39 @@ exports.index = async (req, res) => {
 };
 
 /**
+ * Adds sl_no and the running due balance to purchase ledger rows.
+ * Takes the rows newest-first and returns them newest-first.
+ *
+ * The rows are accepted purchases only (see @helpers/ledger):
+ * - a purchase adds its bill amount;
+ * - a debit payment reduces the due by the amount actually paid;
+ * - a return takes the returned amount back off;
+ * - a credit payment is the mirror entry written beside an advance debit
+ *   ("advance amount changed to paid amount"), so it does not move the due.
+ */
+const withLedgerRunningBalance = (rows) => {
+  let runningBalance = 0;
+  return rows
+    .slice()
+    .reverse()
+    .map((tx, index) => {
+      const amount = parseFloat(tx.txn_amount) || 0;
+      if (tx.type == "Purchase") {
+        runningBalance += amount;
+      } else if (tx.type == "Return" || tx.txn_type == "debit") {
+        runningBalance -= amount;
+      }
+      return {
+        ...tx,
+        txn_date: formatDateTime(tx.txn_date, 8),
+        sl_no: index + 1,
+        balance: displayAmount(runningBalance),
+      };
+    })
+    .reverse();
+};
+
+/**
  * Retrive purchase txn ledger
  */
 exports.txnLedger = async (req, res) => {
@@ -267,7 +308,7 @@ exports.txnLedger = async (req, res) => {
   }
   if (
     !isEmpty(search) &&
-    !(search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
+    !["purchase", "payment", "return"].includes(search.toLowerCase())
   ) {
     conditions[Op.or] = [
       { invoice_number: { [Op.like]: `%${search}%` } },
@@ -280,10 +321,50 @@ exports.txnLedger = async (req, res) => {
     ...conditions,
     ...getDateFromToWhere(date_from, date_to, "invoice_date"),
   };
+
+  // The balance is worked out from the whole ledger; the search / date /
+  // status filters above only choose which rows are shown (see @helpers/ledger).
+  // Only accepted purchases are owed, so only they are in the ledger.
+  const ledgerConditions = {
+    user_id: userID,
+    is_assigned: is_assigned,
+    is_approved: 1,
+  };
+  if (!isEmpty(supplier_id)) ledgerConditions.supplier_id = supplier_id;
+  const typeFilter =
+    !isEmpty(search) && ["purchase", "payment", "return"].includes(search.toLowerCase())
+      ? search.toLowerCase()
+      : null;
+  // Only approved payments count: pending and failed ones are not listed.
+  // A payment that needed approval is stored twice (the request and the
+  // "accepted" row over it); the superseded request must not be listed again.
+  const livePayments = {
+    status: "success",
+    id: { [Op.notIn]: supersededPaymentRowIds() },
+  };
   const paginatorOptions = getPaginationOptions(page, limit);
 
   try {
-    // Fetch all purchases with their related payments
+    // Rows that pass the search / date / status filters (null = no filter)
+    const visibleKeys = await getVisibleLedgerKeys({
+      InvoiceModel: PurchaseModel,
+      PaymentModel,
+      conditions,
+      ledgerConditions,
+      paymentWhere:
+        !isEmpty(search) && !typeFilter
+          ? {
+              ...livePayments,
+              [Op.or]: [
+                { amount: { [Op.like]: `%${search}%` } },
+                { payment_mode: { [Op.like]: `%${search}%` } },
+                { notes: { [Op.like]: `%${search}%` } },
+              ],
+            }
+          : livePayments,
+    });
+
+    // Fetch the whole ledger: all purchases with their related payments
     const allPurchases = await PurchaseModel.findAll({
     // req_data is an unread longtext audit blob, nothing below reads it
     attributes: { exclude: ["req_data"] },
@@ -292,27 +373,21 @@ exports.txnLedger = async (req, res) => {
           model: PaymentModel,
           as: "payments",
           required: false,
-          where:
-            !isEmpty(search) &&
-            !(
-              search.toLowerCase() == "purchase" ||
-              search.toLowerCase() == "payment"
-            )
-              ? {
-                  [Op.or]: [
-                    /* { invoice_number: { [Op.like]: `%${search}%` } }, */
-                    { amount: { [Op.like]: `%${search}%` } },
-                    { payment_mode: { [Op.like]: `%${search}%` } },
-                    { notes: { [Op.like]: `%${search}%` } },
-                  ],
-                }
-              : undefined,
+          where: livePayments,
         },
       ],
-      where: conditions,
-      order: [["invoice_date", "DESC"]],
-      offset: paginatorOptions.offset,
-      limit: paginatorOptions.limit,
+      where: ledgerConditions,
+      order: [
+        ["invoice_date", "DESC"],
+        // same-day invoices keep the order they were entered in
+        ["id", "ASC"],
+      ],
+    });
+
+    const returnEntries = await getInvoiceReturnEntries({
+      ReturnModel,
+      invoices: allPurchases,
+      kind: "purchase",
     });
 
     // Flatten purchases and payments into a single table structure
@@ -340,6 +415,7 @@ exports.txnLedger = async (req, res) => {
       tableData.push({
         index: c,
         id: purchase.id,
+        row_key: ledgerRowKey.invoice(purchase.id),
         date: formatDateTime(purchase.invoice_date, 8),
         txn_date: purchase.invoice_date,
         invoice_number: purchase.invoice_number,
@@ -362,6 +438,7 @@ exports.txnLedger = async (req, res) => {
         tableData.push({
           index: c,
           id: purchase.id,
+          row_key: ledgerRowKey.payment(pay.id),
           date: formatDateTime(pay.payment_date, 8),
           txn_date: pay.payment_date,
           invoice_number: purchase.invoice_number,
@@ -379,6 +456,11 @@ exports.txnLedger = async (req, res) => {
         });
         c++;
       });
+
+      // Add return rows
+      tableData.push(
+        ...buildReturnRows(purchase, returnEntries.get(purchase.id), () => c++),
+      );
     });
 
     tableData.sort((a, b) => new Date(b.index) - new Date(a.index));
@@ -391,102 +473,21 @@ exports.txnLedger = async (req, res) => {
       );
     });
 
-    if (
-      !isEmpty(search) &&
-      (search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
-    ) {
-      tableData = tableData.filter(
-        (table) => table.type.toLowerCase() == search.toLowerCase(),
-      );
-    }
-
     compactLog("tableData:", _compact(tableData));
 
-    let temp_invoice_no = "";
-    let temp_invoice_index = -1;
-    let temp_balance = 0;
-    for (let i = 0; i < tableData.length; i++) {
-      let tx = tableData[i];
-
-      if (temp_invoice_no == "") {
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      } else if (
-        temp_invoice_no != "" &&
-        temp_invoice_no != tx.invoice_number
-      ) {
-        tableData[temp_invoice_index].txn_amount = temp_balance;
-        //tableData[temp_invoice_index].payment_amount = displayAmount(temp_balance);
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      }
-
-      if (tx.type.toLowerCase() == "payment" && tx.txn_type == "credit") {
-        //compactLog(`temp_balance : ${temp_balance}, credited txn_amount : ${tx.txn_amount}, balance : ${temp_balance - tx.txn_amount}`)
-        temp_balance -= tx.txn_amount;
-        temp_balance = temp_balance > 0 ? temp_balance : 0;
-      } else if (tx.type.toLowerCase() == "purchase" && tx.is_approved != 2) {
-        temp_balance = tx.txn_amount;
-      }
-      //compactLog("temp_invoice_no : ", temp_invoice_no, "temp_balance : ", temp_balance);
-    }
-
-    //compactLog("after tableData: ", tableData);
-
     // Compute running balance (Due Amount)
-    let runningBalance = 0;
-    let tempAdvanceDebitInvoice_idx = -1;
-    let hasAdvanceDebit = false;
-    const passbook = tableData
-      .reverse()
-      .map((tx, index) => {
-        /* if (tx.type === 'Purchase') {
-        runningBalance += tx.txn_amount;
-      } else if (tx.type === 'Payment') {
-        runningBalance -= tx.txn_amount;
-      } */
-        if (
-          tempAdvanceDebitInvoice_idx > -1 &&
-          tempAdvanceDebitInvoice_idx + 1 != index
-        ) {
-          tempAdvanceDebitInvoice_idx = -1;
-        }
-        if (tx.txn_type == "" && tx.is_approved != 2) {
-          runningBalance += tx.txn_amount;
-        } else if (
-          tx.type.toLowerCase() == "payment" &&
-          tx.txn_type == "credit"
-        ) {
-          runningBalance -= tx.pay_amount;
-        } else if (
-          tx.txn_type == "credit" &&
-          (tempAdvanceDebitInvoice_idx == -1 ||
-            (tempAdvanceDebitInvoice_idx > -1 &&
-              tempAdvanceDebitInvoice_idx + 1 != index))
-        ) {
-          runningBalance += tx.txn_amount;
-        } else if (tx.txn_type == "debit" && tx.is_advance) {
-          runningBalance -= tx.txn_amount;
-          ((tempAdvanceDebitInvoice_idx = index), (hasAdvanceDebit = true));
-        } else if (tx.txn_type == "debit") {
-          runningBalance -= tx.txn_amount;
-        }
-
-        return {
-          ...tx,
-          txn_date: formatDateTime(tx.txn_date, 8),
-          sl_no: index + 1,
-          balance: displayAmount(runningBalance),
-        };
-      })
-      .reverse();
+    const passbook = withLedgerRunningBalance(tableData);
 
     compactLog("passbook:", _compact(passbook));
 
-    let result = {
-      items: passbook,
-      total: passbook.length,
-    };
+    // Filters and the page window are applied last, on rows that already
+    // carry their true balance.
+    let result = finalizeLedger(passbook, {
+      visibleKeys,
+      typeFilter,
+      offset: paginatorOptions.offset,
+      limit: paginatorOptions.limit,
+    });
     res.send(formatResponse(result, "Purchase Ledger List"));
   } catch (err) {
     res.status(errorCodes.default).send(formatErrorResponse(err));
@@ -526,7 +527,7 @@ exports.downloadTxnLedger = async (req, res) => {
   }
   if (
     !isEmpty(search) &&
-    !(search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
+    !["purchase", "payment", "return"].includes(search.toLowerCase())
   ) {
     conditions[Op.or] = [
       { invoice_number: { [Op.like]: `%${search}%` } },
@@ -539,10 +540,50 @@ exports.downloadTxnLedger = async (req, res) => {
     ...conditions,
     ...getDateFromToWhere(date_from, date_to, "invoice_date"),
   };
+
+  // The balance is worked out from the whole ledger; the search / date /
+  // status filters above only choose which rows are shown (see @helpers/ledger).
+  // Only accepted purchases are owed, so only they are in the ledger.
+  const ledgerConditions = {
+    user_id: userID,
+    is_assigned: is_assigned,
+    is_approved: 1,
+  };
+  if (!isEmpty(supplier_id)) ledgerConditions.supplier_id = supplier_id;
+  const typeFilter =
+    !isEmpty(search) && ["purchase", "payment", "return"].includes(search.toLowerCase())
+      ? search.toLowerCase()
+      : null;
+  // Only approved payments count: pending and failed ones are not listed.
+  // A payment that needed approval is stored twice (the request and the
+  // "accepted" row over it); the superseded request must not be listed again.
+  const livePayments = {
+    status: "success",
+    id: { [Op.notIn]: supersededPaymentRowIds() },
+  };
   //const paginatorOptions = getPaginationOptions(page, limit);
 
   try {
-    // Fetch all purchases with their related payments
+    // Rows that pass the search / date / status filters (null = no filter)
+    const visibleKeys = await getVisibleLedgerKeys({
+      InvoiceModel: PurchaseModel,
+      PaymentModel,
+      conditions,
+      ledgerConditions,
+      paymentWhere:
+        !isEmpty(search) && !typeFilter
+          ? {
+              ...livePayments,
+              [Op.or]: [
+                { amount: { [Op.like]: `%${search}%` } },
+                { payment_mode: { [Op.like]: `%${search}%` } },
+                { notes: { [Op.like]: `%${search}%` } },
+              ],
+            }
+          : livePayments,
+    });
+
+    // Fetch the whole ledger: all purchases with their related payments
     const allPurchases = await PurchaseModel.findAll({
     // req_data is an unread longtext audit blob, nothing below reads it
     attributes: { exclude: ["req_data"] },
@@ -551,27 +592,21 @@ exports.downloadTxnLedger = async (req, res) => {
           model: PaymentModel,
           as: "payments",
           required: false,
-          where:
-            !isEmpty(search) &&
-            !(
-              search.toLowerCase() == "purchase" ||
-              search.toLowerCase() == "payment"
-            )
-              ? {
-                  [Op.or]: [
-                    /* { invoice_number: { [Op.like]: `%${search}%` } }, */
-                    { amount: { [Op.like]: `%${search}%` } },
-                    { payment_mode: { [Op.like]: `%${search}%` } },
-                    { notes: { [Op.like]: `%${search}%` } },
-                  ],
-                }
-              : undefined,
+          where: livePayments,
         },
       ],
-      where: conditions,
-      order: [["invoice_date", "DESC"]],
-      //offset: paginatorOptions.offset,
-      //limit: paginatorOptions.limit
+      where: ledgerConditions,
+      order: [
+        ["invoice_date", "DESC"],
+        // same-day invoices keep the order they were entered in
+        ["id", "ASC"],
+      ],
+    });
+
+    const returnEntries = await getInvoiceReturnEntries({
+      ReturnModel,
+      invoices: allPurchases,
+      kind: "purchase",
     });
 
     // Flatten purchases and payments into a single table structure
@@ -599,6 +634,7 @@ exports.downloadTxnLedger = async (req, res) => {
       tableData.push({
         index: c,
         id: purchase.id,
+        row_key: ledgerRowKey.invoice(purchase.id),
         date: formatDateTime(purchase.invoice_date, 8),
         txn_date: purchase.invoice_date,
         invoice_number: purchase.invoice_number,
@@ -622,6 +658,7 @@ exports.downloadTxnLedger = async (req, res) => {
         tableData.push({
           index: c,
           id: purchase.id,
+          row_key: ledgerRowKey.payment(pay.id),
           date: formatDateTime(pay.payment_date, 8),
           txn_date: pay.payment_date,
           invoice_number: purchase.invoice_number,
@@ -640,6 +677,11 @@ exports.downloadTxnLedger = async (req, res) => {
         });
         c++;
       });
+
+      // Add return rows
+      tableData.push(
+        ...buildReturnRows(purchase, returnEntries.get(purchase.id), () => c++),
+      );
     });
 
     tableData.sort((a, b) => new Date(b.index) - new Date(a.index));
@@ -652,95 +694,11 @@ exports.downloadTxnLedger = async (req, res) => {
       );
     });
 
-    if (
-      !isEmpty(search) &&
-      (search.toLowerCase() == "purchase" || search.toLowerCase() == "payment")
-    ) {
-      tableData = tableData.filter(
-        (table) => table.type.toLowerCase() == search.toLowerCase(),
-      );
-    }
-
     compactLog("tableData:", _compact(tableData));
 
-    let temp_invoice_no = "";
-    let temp_invoice_index = -1;
-    let temp_balance = 0;
-    for (let i = 0; i < tableData.length; i++) {
-      let tx = tableData[i];
-
-      if (temp_invoice_no == "") {
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      } else if (
-        temp_invoice_no != "" &&
-        temp_invoice_no != tx.invoice_number
-      ) {
-        tableData[temp_invoice_index].txn_amount = temp_balance;
-        //tableData[temp_invoice_index].payment_amount = displayAmount(temp_balance);
-        temp_invoice_no = tx.invoice_number;
-        temp_invoice_index = i;
-      }
-
-      if (tx.type.toLowerCase() == "payment" && tx.txn_type == "credit") {
-        //compactLog(`temp_balance : ${temp_balance}, credited txn_amount : ${tx.txn_amount}, balance : ${temp_balance - tx.txn_amount}`)
-        temp_balance -= tx.txn_amount;
-        temp_balance = temp_balance > 0 ? temp_balance : 0;
-      } else if (tx.type.toLowerCase() == "purchase" && tx.is_approved != 2) {
-        temp_balance = tx.txn_amount;
-      }
-      //compactLog("temp_invoice_no : ", temp_invoice_no, "temp_balance : ", temp_balance);
-    }
-
-    //compactLog("after tableData: ", tableData);
-
     // Compute running balance (Due Amount)
-    let runningBalance = 0;
-    let tempAdvanceDebitInvoice_idx = -1;
-    let hasAdvanceDebit = false;
-    let passbook = tableData
-      .reverse()
-      .map((tx, index) => {
-        /* if (tx.type === 'Purchase') {
-        runningBalance += tx.txn_amount;
-      } else if (tx.type === 'Payment') {
-        runningBalance -= tx.txn_amount;
-      } */
-
-        if (
-          tempAdvanceDebitInvoice_idx > -1 &&
-          tempAdvanceDebitInvoice_idx + 1 != index
-        ) {
-          tempAdvanceDebitInvoice_idx = -1;
-        }
-        if (tx.txn_type == "" && tx.is_approved != 2) {
-          runningBalance += tx.txn_amount;
-        } else if (
-          tx.type.toLowerCase() == "payment" &&
-          tx.txn_type == "credit"
-        ) {
-          runningBalance -= tx.pay_amount;
-        } else if (
-          tx.txn_type == "credit" &&
-          (tempAdvanceDebitInvoice_idx == -1 ||
-            (tempAdvanceDebitInvoice_idx > -1 &&
-              tempAdvanceDebitInvoice_idx + 1 != index))
-        ) {
-          runningBalance += tx.txn_amount;
-        } else if (tx.txn_type == "debit" && tx.is_advance) {
-          runningBalance -= tx.txn_amount;
-          ((tempAdvanceDebitInvoice_idx = index), (hasAdvanceDebit = true));
-        } else if (tx.txn_type == "debit") {
-          runningBalance -= tx.txn_amount;
-        }
-        return {
-          ...tx,
-          txn_date: formatDateTime(tx.txn_date, 8),
-          sl_no: index + 1,
-          balance: displayAmount(runningBalance),
-        };
-      })
-      .reverse();
+    let passbook = withLedgerRunningBalance(tableData);
+    passbook = finalizeLedger(passbook, { visibleKeys, typeFilter }).items;
 
     passbook = passbook.sort((a, b) => {
       compactLog(
@@ -768,9 +726,11 @@ exports.downloadTxnLedger = async (req, res) => {
       logo = fs.readFileSync(`public/images/logo.png`).toString("base64");
     }
 
+    // The footer follows the page width. A fixed 1000px one is wider than an A4
+    // page and pushed the whole ledger past the right edge of the PDF.
     let footerhtml = `
-                <div class="invoice" style="width: 1000px; padding:15px; margin: 0px; background-color: #f9f9f9; border-top: 2px solid #000;">
-                    <table cellpadding="0" cellspacing="1" width="1000px" style="margin:auto;" >
+                <div class="invoice" style="width: 100%; box-sizing: border-box; padding:15px; margin: 0px; background-color: #f9f9f9; border-top: 2px solid #000;">
+                    <table cellpadding="0" cellspacing="1" width="100%" style="margin:auto;" >
                         <tbody>
                             <tr>
                                 <td><table cellspacing="0" cellpadding="0"
@@ -1114,7 +1074,7 @@ exports.downloadTxnLedger = async (req, res) => {
                                       </td>
                                       <td style="text-align: left;
                                           font-size: 11px;
-                                          font-weight: 400;">
+                                          font-weight: 400; white-space: nowrap;">
                                           ${passbook[i].invoice_number}
                                       </td>
                                       <td style="text-align:
@@ -5463,7 +5423,6 @@ exports.downloadInvoiceInfo = async (req, res) => {
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 38px; padding: 5px 3px;">Unit</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 50px; padding: 5px 3px;">Rate</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 600; border: 1px solid #ffffff; width: 65px; padding: 5px 3px;"><b>Making<br/>Charge</b></th>
-                                      <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 48px; padding: 5px 3px;">Tax<br/>%</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 75px; padding: 5px 3px;">Amount (₹)</th>
                                   </tr>
                                   <tr style="background-color: #1E2757;">
@@ -5478,6 +5437,8 @@ exports.downloadInvoiceInfo = async (req, res) => {
     let totalTaxableAmt = 0;
     let totalMakingCharge = 0;
     let totalTax = 0;
+    let totalMaterialTax = 0;
+    let taxPercentSet = new Set();
 
     if (purchaseData.products) {
       purchaseData.products.forEach((product) => {
@@ -5505,6 +5466,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
       let taxPercent = parseFloat(item.tax) || 0;
       totalTaxableAmt += taxableAmt;
       totalTax += (taxableAmt * taxPercent) / 100;
+      taxPercentSet.add(taxPercent);
       item.material.forEach((mat) => {
         const key = mat.name;
         if (!materialTotals[key]) {
@@ -5513,12 +5475,20 @@ exports.downloadInvoiceInfo = async (req, res) => {
             unit: mat.unit,
             rate: parseFloat(mat.rate) || 0,
             amount: 0,
+            tax: 0,
+            taxPercents: new Set(),
             isGold: key.toLowerCase().includes("gold"),
           };
         }
+        const matAmount =
+          mat.material_cost != null /* after the discount */
+            ? parseFloat(mat.material_cost) || 0
+            : (parseFloat(mat.weight) || 0) * (parseFloat(mat.rate) || 0);
         materialTotals[key].weight += parseFloat(mat.weight) || 0;
-        materialTotals[key].amount +=
-          (parseFloat(mat.weight) || 0) * (parseFloat(mat.rate) || 0);
+        materialTotals[key].amount += matAmount;
+        materialTotals[key].tax += (matAmount * taxPercent) / 100;
+        materialTotals[key].taxPercents.add(taxPercent);
+        totalMaterialTax += (matAmount * taxPercent) / 100;
       });
 
       let materialNames = item.material.map((itm) => itm.name).join("<br/>");
@@ -5527,7 +5497,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
         .join("<br/>");
       let materialUnits = item.material.map((itm) => itm.unit).join("<br/>");
       let materialRates = item.material
-        .map((itm) => parseFloat(itm.rate).toFixed(2))
+        .map((itm) => /* rate after discount, so it matches the amount charged */ (itm.material_cost != null && parseFloat(itm.weight) ? parseFloat(itm.material_cost) / parseFloat(itm.weight) : parseFloat(itm.rate)).toFixed(2))
         .join("<br/>");
       let bgTrColor = i % 2 == 0 ? "#f5f5f5" : "#ffffff";
       let slNo = i + 1 <= 9 ? "0" + (i + 1) : i + 1;
@@ -5544,19 +5514,18 @@ exports.downloadInvoiceInfo = async (req, res) => {
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${materialUnits}</td>
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${materialRates}</td>
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${makingCharge > 0 ? makingCharge.toFixed(2) : "-"}</td>
-                  <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${item.tax}%</td>
                   <td style="text-align: right; font-size: 11px; font-weight: 600; padding: 6px 4px; border: 1px solid #e0e0e0; color: #1E2746;">${item.taxableAmount.toFixed(2)}</td>
               </tr>`;
     }
 
     /* Summary rows below the table */
-    html += `<tr><td colspan="12" style="border-bottom: none; padding: 4px;"></td></tr>`;
+    html += `<tr><td colspan="11" style="border-bottom: none; padding: 4px;"></td></tr>`;
 
     /* Total Gross Weight */
     html += `<tr>
-                <td colspan="5" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; border-bottom: 1px solid #e0e0e0;">Total Gross Weight (GW)</td>
-                <td colspan="2" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #e0e0e0;">${totalGrossWeight.toFixed(3)} gm</td>
-                <td colspan="5" style="border-bottom: 1px solid #e0e0e0;"></td>
+                <td colspan="3" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; border-bottom: 1px solid #e0e0e0;">Total Gross Weight (GW)</td>
+                <td colspan="2" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #e0e0e0;">${totalGrossWeight.toFixed(3)} gm</td>
+                <td colspan="6" style="border-bottom: 1px solid #e0e0e0;"></td>
             </tr>`;
 
     /* Material-wise totals (gold first) */
@@ -5570,28 +5539,62 @@ exports.downloadInvoiceInfo = async (req, res) => {
       let isGold = name.toLowerCase().includes("gold");
       let fontWeight = isGold ? "600" : "400";
       let fontColor = isGold ? "#1E2746" : "#555";
+      let matTaxPct =
+        data.taxPercents.size === 1 ? `x ${[...data.taxPercents][0]}%` : "";
       html += `<tr>
-                  <td colspan="4" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; border-bottom: 1px solid #eeeeee;">${name}</td>
+                  <td colspan="3" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; border-bottom: 1px solid #eeeeee;">${name}</td>
                   <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${data.weight.toFixed(3)} ${data.unit}</td>
-                  <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">x ${data.rate.toFixed(2)}</td>
+                  <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">x ${(data.weight ? data.amount / data.weight : data.rate).toFixed(2)}</td>
                   <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${data.amount.toFixed(2)}</td>
-                  <td colspan="2" style="border-bottom: 1px solid #eeeeee;"></td>
+                  <td style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${matTaxPct}</td>
+                  <td style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${(data.amount + data.tax).toFixed(2)}</td>
               </tr>`;
     }
 
-    /* Making Charge */
+    /* Making Charge — its tax is the remainder once material tax is out, so
+       the rows always add up to the totals below. The x N% label only shows
+       when every item shares one rate. */
+    let makingChargeTax = totalTax - totalMaterialTax;
     if (totalMakingCharge > 0) {
+      let makingTaxPct =
+        taxPercentSet.size === 1 ? `x ${[...taxPercentSet][0]}%` : "";
       html += `<tr>
-                  <td colspan="8" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Making Charge</td>
+                  <td colspan="7" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Making Charge</td>
                   <td colspan="2" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${totalMakingCharge.toFixed(2)}</td>
-                  <td colspan="2"></td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: center; white-space: nowrap;">${makingTaxPct}</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${(totalMakingCharge + makingChargeTax).toFixed(2)}</td>
               </tr>`;
     }
 
-    /* Taxable Amount total */
+    /* Report Charge - right after the making charge, and part of the taxable amount */
+    const summaryReportQty = purchaseData.sale
+      ? parseInt(purchaseData.sale.report_qty) || 0
+      : 0;
+    const summaryReportRate = purchaseData.sale
+      ? parseFloat(purchaseData.sale.report_charge) || 0
+      : 0;
+    const summaryReportTaxPct = purchaseData.sale
+      ? parseFloat(purchaseData.sale.report_tax_percentage) || 0
+      : 0;
+    const summaryReportAmt = summaryReportQty * summaryReportRate;
+    const summaryReportTax = (summaryReportAmt * summaryReportTaxPct) / 100;
+    if (summaryReportAmt > 0) {
+      html += `<tr>
+                  <td colspan="7" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Report Charge (${summaryReportQty} pcs x ${summaryReportRate.toFixed(2)})</td>
+                  <td colspan="2" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${summaryReportAmt.toFixed(2)}</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: center; white-space: nowrap;">x ${summaryReportTaxPct}%</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${(summaryReportAmt + summaryReportTax).toFixed(2)}</td>
+              </tr>`;
+    }
+
+    /* Total: net in the amount column, gross in the with-tax column */
+    const totalBeforeTax = totalTaxableAmt + summaryReportAmt;
+    const totalTaxAll = totalTax + summaryReportTax;
     html += `<tr style="border: none;">
-                <td colspan="9" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 4px 4px 2px; border-top: 2px solid #90caf9; border-bottom: none;">Taxable Amt.</td>
-                <td colspan="3" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; padding: 4px 4px 2px; border-top: 2px solid #90caf9; border-bottom: none;">${totalTaxableAmt.toFixed(2)}</td>
+                <td colspan="7" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">Total</td>
+                <td colspan="2" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${totalBeforeTax.toFixed(2)}</td>
+                <td style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${totalTaxAll.toFixed(2)}</td>
+                <td style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${(totalBeforeTax + totalTaxAll).toFixed(2)}</td>
             </tr>`;
 
     let receive_metal = 0;
@@ -5614,25 +5617,6 @@ exports.downloadInvoiceInfo = async (req, res) => {
     let rest_metal =
       Math.round((fine_metals - receive_metal) * 100) / 100 + 0;
 
-    let totalReportCharge = 0;
-    let taxOnReportCharge = 0;
-    if (purchaseData.sale) {
-      totalReportCharge =
-        parseInt(purchaseData.sale.report_qty) *
-        parseFloat(purchaseData.sale.report_charge);
-      taxOnReportCharge =
-        (totalReportCharge *
-          parseFloat(purchaseData.sale.report_tax_percentage)) /
-        100;
-    }
-
-    if (purchaseData.sale && purchaseData.sale.report_qty > 0) {
-      html += `<tr style="border: none;">
-                  <td colspan="2" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 2px 4px; border: none;">Report Charges (${parseFloat(purchaseData.sale.report_tax_percentage).toFixed(0)}%)</td>
-                  <td colspan="6" style="font-size: 12px; color: #555; padding: 2px 4px; border: none;">${purchaseData.sale.report_qty} Pics x ${parseFloat(purchaseData.sale.report_charge).toFixed(2)} =</td>
-                  <td colspan="4" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; padding: 2px 4px; border: none;">${totalReportCharge.toFixed(2)}</td>
-              </tr>`;
-    }
 
     if (metalExists) {
       metalHtml = `<table cellspacing="0" cellpadding="0" width="100%" style="border-collapse: collapse;">`;
