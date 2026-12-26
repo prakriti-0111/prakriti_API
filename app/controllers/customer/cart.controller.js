@@ -21,6 +21,15 @@ const TaxSlabModel = db.tax_slabs;
 const PromocodeModel = db.promocodes;
 
 /**
+ * One comparable text for a set of picked materials (material + purity), so two
+ * cart lines can be checked for holding exactly the same choices.
+ */
+const materialsKey = (materials) => (materials || [])
+  .map((m) => parseInt(m.material_id) + ":" + (parseInt(m.purity_id) || 0))
+  .sort()
+  .join(",");
+
+/**
  * Find a cart row only if it belongs to the caller (user_id when logged in, else guest cookie_id)
  */
 const findOwnCart = (req) => {
@@ -253,34 +262,30 @@ exports.store = async (req, res) => {
     return res.status(errorCodes.default).send(formatErrorResponse('Invalid request. No cookie or user id found.'));
   }
 
-  let cart = await cartsModel.findOne({
+  // The same product and size can be in the cart more than once with different
+  // options / purities, so look through all of those lines for the one that holds
+  // exactly the materials being added. Only that identical line gets its quantity
+  // increased; anything else becomes a new line.
+  let sameSizeCarts = await cartsModel.findAll({
     where: {
       product_id: data.product_id, 
       size_id: data.size_id, 
       [Op.or]: uniqueCondition
-    }
+    },
+    order: [["id", "ASC"]]
   });
-  //let cart = await cartsModel.findOne({where: {certificate_no: data.certificate_no, size_id: data.size_id, [Op.or]: [{user_id: user_id}, {cookie_id: cookie_id}]}});
+  let cart = null;
+  let addedKey = materialsKey(data.materials);
+  for(let i = 0; i < sameSizeCarts.length; i++){
+    let lineMaterials = await cartMaterialsModel.findAll({ where: { cart_id: sameSizeCarts[i].id } });
+    if(materialsKey(lineMaterials) == addedKey){
+      cart = sameSizeCarts[i];
+      break;
+    }
+  }
   
   let isCartUpdated = false;
   if(cart){
-
-    //check if cart metarials is match
-    let isMaterialsMatch = true;
-    for(let i = 0; i < data.materials.length; i++){
-      let cartMaterial = await cartMaterialsModel.findOne({
-        where: {
-          cart_id: cart.id, 
-          material_id: data.materials[i].material_id,
-          purity_id: data.materials[i].purity_id
-        }
-      });
-      if(!cartMaterial){
-        isMaterialsMatch = false;
-      }
-    }
-    
-    if(isMaterialsMatch){
 
       if(parseInt(cart.quantity) == maxEachProductQty){
         return res.status(errorCodes.default).send(formatErrorResponse("You can't add more than " + maxEachProductQty + "."));
@@ -296,7 +301,6 @@ exports.store = async (req, res) => {
         }
       }
       isCartUpdated = true;
-    }
   }
   
   if(!isCartUpdated){
@@ -499,6 +503,54 @@ exports.updateSizeMaterial = async (req, res) => {
     return res.status(errorCodes.default).send(formatErrorResponse('Cart does not exists.'));
   }
   let data = req.body;
+  const maxEachProductQty = 10;
+
+  // What this line will hold once the change is applied (size + picked materials).
+  let currentMaterials = await cartMaterialsModel.findAll({ where: { cart_id: cart.id } });
+  let newSizeId = 'size_id' in data ? data.size_id : cart.size_id;
+  let newMaterials = 'materials' in data
+    ? data.materials.map((m) => ({ material_id: m.material_id, purity_id: m.purity_id }))
+    : currentMaterials.map((m) => ({ material_id: m.material_id, purity_id: m.purity_id }));
+  if('purity_id' in data && 'material_id' in data){
+    newMaterials = newMaterials.map((m) => m.material_id == data.material_id ? { material_id: m.material_id, purity_id: data.purity_id } : m);
+  }
+
+  // If the change makes this line identical to another line of the same cart
+  // (same product, size, options and purities) the two become one line and the
+  // quantities are added. Stock and manual lines are never merged.
+  let twin = null;
+  if(!cart.is_manual && !cart.stock_id && !cart.certificate_no){
+    let ownerCondition = cart.user_id ? { user_id: cart.user_id } : { cookie_id: cart.cookie_id };
+    let others = await cartsModel.findAll({
+      where: {
+        ...ownerCondition,
+        id: { [Op.ne]: cart.id },
+        product_id: cart.product_id,
+        size_id: newSizeId
+      }
+    });
+    others = others.filter((o) => !o.is_manual && !o.stock_id && !o.certificate_no);
+    let newKey = materialsKey(newMaterials);
+    for(let i = 0; i < others.length; i++){
+      let otherMaterials = await cartMaterialsModel.findAll({ where: { cart_id: others[i].id } });
+      if(materialsKey(otherMaterials) == newKey){
+        twin = others[i];
+        break;
+      }
+    }
+  }
+
+  if(twin){
+    let mergedQty = parseInt(twin.quantity) + parseInt(cart.quantity);
+    if(mergedQty > maxEachProductQty){
+      return res.status(errorCodes.default).send(formatErrorResponse("This item is already in your cart. You can't add more than " + maxEachProductQty + "."));
+    }
+    await cartsModel.update({ quantity: mergedQty }, { where: { id: twin.id } });
+    await cartMaterialsModel.destroy({ where: { cart_id: cart.id } });
+    await cartsModel.destroy({ where: { id: cart.id } });
+    return res.send(formatResponse([], "Cart updated successfully"));
+  }
+
   let updateObj = {};
   if('total_weight' in data){
     updateObj.total_weight = data.total_weight;
@@ -531,8 +583,6 @@ exports.updateSizeMaterial = async (req, res) => {
   }
 
   res.send(formatResponse([], "Cart updated successfully"));
-
-
 }
 
 /**
