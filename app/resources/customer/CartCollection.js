@@ -1,5 +1,5 @@
 const {
-  mapConcurrent, isObject, isEmpty, priceFormat, displayAmount, getFileAbsulatePath, weightFormat } = require("@helpers/helper");
+  mapConcurrent, isObject, isEmpty, priceFormat, displayAmount, getFileAbsulatePath, weightFormat, convertUnitToGram } = require("@helpers/helper");
 const {CartMaterialCollection} = require("@resources/customer/CartMaterialCollection");
 const {getProductSizeMaterials} = require("@library/common");
 
@@ -43,6 +43,25 @@ const getModelObject = async(data, role) => {
         total_material_discount += cartMaterials[i].discount;
     }
     total_discount += total_material_discount; 
+
+    // Making charge weight. For a product whose materials are alternatives of
+    // each other (groups, e.g. 10 / 20 / 30-Diamond) the product details page
+    // charges per-gram making on the weight of the whole size, not only on the
+    // options that were picked, so the cart does the same and both show one price.
+    // Manual (loose material) and stock lines keep their own weight.
+    let size_materials = await getProductSizeMaterials(data.product.id, data.product.type);
+    let making_weight = total_weight;
+    let isStockLine = !isEmpty(data.stock_id) || !isEmpty(data.certificate_no);
+    if(!data.is_manual && !isStockLine && data.product.type != "material"){
+        let sizeMaterial = size_materials.find((s) => s.size_id == data.size_id);
+        if(sizeMaterial && sizeMaterial.mgroup && sizeMaterial.mgroup.length > 0){
+            let size_weight = 0;
+            for(let i=0;i<sizeMaterial.materials.length;i++){
+                size_weight += parseFloat(convertUnitToGram(sizeMaterial.materials[i].unit_name, sizeMaterial.materials[i].weight)) || 0;
+            }
+            making_weight = weightFormat(size_weight);
+        }
+    }
     let making_charge_discount_amount = 0, making_charge_discount_percent = 0;
     if(sub_category){
         sub_making_charge_type = sub_category ? sub_category.making_charge_type : '';
@@ -51,7 +70,7 @@ const getModelObject = async(data, role) => {
         if(sub_making_charge_type == "per_piece"){
             total_making_charge = priceFormat(parseFloat(sub_making_charge));
         }else if(sub_making_charge_type == "per_gram"){
-            total_making_charge = priceFormat(total_weight * parseFloat(sub_making_charge));
+            total_making_charge = priceFormat(making_weight * parseFloat(sub_making_charge));
         }
         making_charge_discount_amount = making_charge_discount_percent > 0 ? priceFormat(total_making_charge * making_charge_discount_percent / 100) : 0;
         price_sub_total += total_making_charge;
@@ -78,7 +97,6 @@ const getModelObject = async(data, role) => {
     let total_price_without_dis = data.is_manual ? priceFormat(price_sub_total) : priceFormat(price_sub_total * data.quantity);
 
     let image = data.product && !isEmpty(data.product.main_image) ? getFileAbsulatePath(data.product.main_image) : '';
-    let size_materials = await getProductSizeMaterials(data.product.id, data.product.type);
     let manual_weight = data.is_manual ? weightFormat(cartMaterials[0].weight) : '';
     let manual_qty = data.is_manual ? data.quantity : '';
 
